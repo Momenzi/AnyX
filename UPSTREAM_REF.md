@@ -9,28 +9,30 @@
 
 ## Copied Snapshot Closure (`vendor/vodka-snapshot/`)
 
-Total copied snapshot: **109 files (~17.14 MB)** — all clean as of `ac5c01635670803c46723cb414ee62793e41ee71` (none of the 4 copied crates had uncommitted edits in `vodka-main`):
+Clean `v0.9.0-amd.1` (`ac5c01635670803c46723cb414ee62793e41ee71`) snapshot extracted via read-only `git archive ac5c016` (zero paths pointing outside `G:\AnyX`):
 
-1. `vendor/vodka-snapshot/larp-tracy/` — zero-cost Tracy instrumentation stubs (required by `larp-shader` and `larp-pipeline`).
-2. `vendor/vodka-snapshot/larp-core/` — shared logging/switch/path utilities (required by `larp-pipeline`).
-3. `vendor/vodka-snapshot/larp-pipeline/` — content-addressed cache helpers (`Cache`, `CacheKey`).
-4. `vendor/vodka-snapshot/larp-shader/` — Xbox VSH5 / GFX10 -> SM 6.6 DXIL translator, DXBC/DXIL container parser & signer, per-hash shader rules, and embedded translation tables.
-5. `vendor/vodka-snapshot/retired_shaders.rs` — read-only copy of `RETIRED` shader list for exact `SHADER_PACK_SHA256` verification parity with `vodka-launcher.exe`.
+1. **Phase 1 Translator & Common Closure:** `larp-tracy/`, `larp-core/`, `larp-pipeline/`, `larp-shader/`, `retired_shaders.rs`.
+2. **Phase 2 Option C Isolated Runtime Closure:** `larp-pe/`, `larp-loader/`, `larp-formats/`, `larp-deflate/`, `larp-opus/`, `larp-overlay/`, `larp-ultrawide/`, `larp-game/`, `larp-gpu/`, `larp-hle/`, `larp/` (`apps/larp`), and `third-party/{libdeflate-1.27,opus-1.5.2}`.
 
 ## Preserved `v0.9.0-amd.1` RDNA 2 Translation Flags & Fixes
 
-All active `v0.9.0-amd.1` RDNA 2 translation semantics inside `vendor/vodka-snapshot/larp-shader` are preserved unmodified:
+All active `v0.9.0-amd.1` RDNA 2 translation semantics and runtime VRAM/residency policies are preserved intact:
 
 - **Adapter & Wave Policy:** Native Windows AMD RDNA 2 (`host_amd = true`, `host_rdna2 = true`, `host_nvidia = false`, `host_rx_9000 = false`, `max_wave = 64` with automatic Wave32 fallback on Wave64-unsupported compute programs and `#2573` Wave32 lane masking).
-- **CFG & Quad Safety:** `RDNA #164` `join_edges = true`, `no_live_quads` (`without_live_quads`), `classifier_uint = true`, `kill_exclusions = []` on RDNA 2, `promoted_cbv_shift = false`, `null_slot = 606782`.
-- **Precision & Fast-FP:** `LARP_AMD_FAST_FP` (`Safe AMD Fast-FP` without unsafe `nnan`/`ninf` assumptions) and `LARP_F16_NATIVE` exact half-precision narrowing (`f16native.rs`).
-- **RDNA 2 Visual & Shader Rules:** Global AMD plain-branch rewrite (`#3969` / beach & terrain fix), `coherent_views` + `written_too()` OOB store fix, Darner water mosaic `first_thread_init()`, `#2585` / `WATER_TAPS`, `ROUNDED_POINT_SAMPLES` (`by_hash/rounded_point_samples.rs`), `SUN_TILE_PACK`, `WIDE_TILES`, `cube_arrays` distant streetlamp lighting, DXR `COMMITTED_TRIANGLE_HIT` guards, and `LARP_NO_RT` switch.
-- **Replacement Shader Pack Parity:** Exact `SHADER_PACK_SHA256` (`03e8773e743584e3a0e762ad6f9ba4a841188eb80fc4dfc84c0a62004b7a8744`) over the 183 active `shader-replace/` files (excluding `RETIRED`).
+- **CFG & Quad Safety:** `RDNA #164` `join_edges = true`, `no_live_quads`, `classifier_uint = true`, `kill_exclusions = []` on RDNA 2, `promoted_cbv_shift = false`, `null_slot = 606782`.
+- **Precision & Visual Rules:** `LARP_AMD_FAST_FP`, `LARP_F16_NATIVE`, `#3969` plain-branch rewrite, `coherent_views` + `written_too()`, `WATER_TAPS`, `ROUNDED_POINT_SAMPLES`, `SUN_TILE_PACK`, `WIDE_TILES`, `cube_arrays`, `LARP_NO_RT`.
+- **RDNA 2 + 8 GB VRAM Stack:** `frame_pacing = off`, `full_tlas_builds = false`, `rt_max_concurrent_builds = 0`, `order_rt_position_copies = false`, `rt_global_barriers`, `bvh_fences`, `stage_post_build_in_vram`, `compact_prebuilt_rt`, tiled `AliasPool`, `LARP_RESIDENCY_HOT_HEAPS`, `LARP_RESIDENCY_RECOVERY`, `PreloadNoDepthMode::Drawn`, `Kind::CardTransient`, `Kind::CardTilesSmall`, `4 MiB CardGeometryTiles`, `16x AF`, DirectStorage zlib-off, `LARP_TEX_BLOCK_MB` & `LARP_RT_SMALL_HEAP_KIB`.
+- **Replacement Shader Pack Parity:** Exact `SHADER_PACK_SHA256` (`03e8773e743584e3a0e762ad6f9ba4a841188eb80fc4dfc84c0a62004b7a8744`) over the 183 active `shader-replace/` files.
 
 ## Local Patches Applied Inside `G:\AnyX`
 
-- `vendor/vodka-snapshot/larp-shader/translation_format.rs`: Adjusted workspace root relative paths (`../../Cargo.toml`, `../../Cargo.lock`, `../../rust-toolchain.toml` -> `../../../Cargo.toml`, `../../../Cargo.lock`, `../../../rust-toolchain.toml`) to match `vendor/vodka-snapshot/larp-shader` nesting depth inside `G:\AnyX`. All shader translation logic and rules are 100% unmodified from `v0.9.0-amd.1` (`ac5c01635670803c46723cb414ee62793e41ee71`).
-- `rust-toolchain.toml`: Copied upstream toolchain pin (`1.98.1`, `x86_64-pc-windows-msvc`) into `G:\AnyX\rust-toolchain.toml`.
-- `crates/anyx-common/`: New standalone library implementing RDNA 2 policy publication, `VICPSHD1`/`VICPSOS1` read-only cache parsers, `SHADER_PACK_SHA256` + per-shader replacement hashing, two-layer keying (Layer A `aot_dxil` vs Layer B `aot_pso`), DXGI / `amdxc64.dll` hardware version probing, and integrity-checked pack storage with silent miss fallback.
-- `crates/anyx-aot/`: New standalone CLI (`scan`, `build`, `verify`) with bounded worker threads, `--mode drawn` (default for 8 GB GPUs) / `--mode full`, and `--dry-run` / `--limit` support.
-- `runtime-hook/`: Self-contained `ANYX_AOT_DIR` opt-in runtime hook module and Phase 2 integration blueprint for building `G:\AnyX\test_runtime\anyx-vodka.exe`.
+- `vendor/vodka-snapshot/larp-shader/translation_format.rs`: Adjusted workspace root relative paths (`../../` → `../../../`) for `vendor/vodka-snapshot/` nesting depth.
+- `vendor/vodka-snapshot/larp-deflate/build.rs` & `larp-opus/build.rs`: Adjusted `third-party/` relative path (`../../third-party` → `../third-party`) strictly inside `G:\AnyX`.
+- `vendor/vodka-snapshot/larp/build.rs`: Skipped DXC `replacements()` rebuild (isolated runtime reuses read-only `G:\VODKA-AMD\shader-replace` via `LARP_SHADER_REPLACE`) and defaulted `VODKA_BUILD_ID` to `"anyx-v0.9.0-amd.1"`.
+- `vendor/vodka-snapshot/larp-gpu/Cargo.toml`: Added workspace dependency `anyx-common`.
+- `vendor/vodka-snapshot/larp-gpu/src/pipeline/manifest.rs`: Registered `"ANYX_AOT_DIR"` and `"ANYX_MIP_CAP_8GB"` in `RUNTIME_ONLY` + added unit test.
+- `vendor/vodka-snapshot/larp-gpu/src/anyx_aot.rs` & `shader_cache.rs`: Wired opt-in `ANYX_AOT_DIR` read-only Layer A DXIL loader with full `HostShader` binding reconstruction, silent fallback, and summary logging.
+- `vendor/vodka-snapshot/larp-gpu/src/anyx_mip_cap.rs` & `mips.rs`: Added opt-in zero-disk `ANYX_MIP_CAP_8GB=1` selective mip-0 cap (`>= 2048px`, `>= 8` mips, 2D single-slice BC1/BC3/BC7 only; strictly protecting UI/HUD/fonts/LUTs/cubemaps/arrays/targets/BC5 normal maps/BC4/R8/RG8/R16/RGBA8) + unit tests.
+- `vendor/vodka-snapshot/larp-gpu/src/rt.rs`: Added age-gated `compact_not_before` (`REHYDRATE_COMPACT_DELAY = 15`, `TITLE_BUILD_COMPACT_DELAY = 60`, `REBUILT_COMPACT_DELAY = 120`), tight over-budget `16 MiB/frame` trickle, and `CompactChurnGuard` backoff to mitigate interior/cutscene RT compaction abandonment storms + unit tests.
+- `crates/anyx-common/` & `crates/anyx-aot/`: Added `host_shader_codec.rs` so `anyx-aot` embeds full `HostShader` bindings into `.dxilpack` artifacts.
+- `rust-toolchain.toml`: Copied upstream toolchain pin (`1.98.1`, `x86_64-pc-windows-msvc`).

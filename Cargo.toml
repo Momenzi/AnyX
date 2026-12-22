@@ -5,6 +5,17 @@ members = [
     "vendor/vodka-snapshot/larp-core",
     "vendor/vodka-snapshot/larp-pipeline",
     "vendor/vodka-snapshot/larp-shader",
+    "vendor/vodka-snapshot/larp-pe",
+    "vendor/vodka-snapshot/larp-loader",
+    "vendor/vodka-snapshot/larp-formats",
+    "vendor/vodka-snapshot/larp-deflate",
+    "vendor/vodka-snapshot/larp-opus",
+    "vendor/vodka-snapshot/larp-overlay",
+    "vendor/vodka-snapshot/larp-ultrawide",
+    "vendor/vodka-snapshot/larp-game",
+    "vendor/vodka-snapshot/larp-gpu",
+    "vendor/vodka-snapshot/larp-hle",
+    "vendor/vodka-snapshot/larp",
     "crates/anyx-common",
     "crates/anyx-aot",
 ]
@@ -20,24 +31,42 @@ publish = false
 # Vendored Vodka_AMD v0.9.0-amd.1 snapshot (strictly isolated inside G:\AnyX)
 larp-tracy = { path = "vendor/vodka-snapshot/larp-tracy" }
 larp-core = { path = "vendor/vodka-snapshot/larp-core" }
+larp-pipeline = { path = "vendor/vodka-snapshot/larp-pipeline" }
 larp-shader = { path = "vendor/vodka-snapshot/larp-shader" }
+larp-pe = { path = "vendor/vodka-snapshot/larp-pe" }
+larp-loader = { path = "vendor/vodka-snapshot/larp-loader" }
+larp-formats = { path = "vendor/vodka-snapshot/larp-formats" }
+larp-deflate = { path = "vendor/vodka-snapshot/larp-deflate" }
+larp-opus = { path = "vendor/vodka-snapshot/larp-opus" }
+larp-ultrawide = { path = "vendor/vodka-snapshot/larp-ultrawide" }
+larp-game = { path = "vendor/vodka-snapshot/larp-game" }
+larp-gpu = { path = "vendor/vodka-snapshot/larp-gpu" }
+larp-hle = { path = "vendor/vodka-snapshot/larp-hle" }
 
 # AnyX internal crates
 anyx-common = { path = "crates/anyx-common" }
 
 # External dependencies (pinned to match v0.9.0-amd.1 compatibility)
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 blake3 = "1.8.7"
+memchr = "2.8.3"
 sha2 = "0.10.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+walkdir = "2.5.1"
+opus-pure = "0.2.4"
+mimalloc = { version = "0.1.52", default-features = false }
 windows-sys = "0.61.2"
 windows = "0.62.2"
+windows-core = "0.62.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

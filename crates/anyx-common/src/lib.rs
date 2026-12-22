@@ -3,6 +3,7 @@
 //! `shader-replace/` manifest verification, read-only VODKA cache parsers, and
 //! checksummed AOT storage with silent miss/corruption fallback.
 
+pub mod host_shader_codec;
 pub mod keys;
 pub mod policy;
 pub mod replace;

@@ -57,6 +57,11 @@ pub struct DxilArtifactMeta {
     pub static_sampler_count: usize,
     pub dxil_size_bytes: usize,
     pub dxil_header_digest_hex: String,
+    /// Optional serialized `HostShader` bindings (excluding `dxil` bytes)
+    /// produced by `host_shader_codec::encode_bindings` so `ANYX_AOT_DIR`
+    /// hits bypass `larp_shader::emit::translate()` completely.
+    #[serde(default)]
+    pub host_shader_wire: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +69,15 @@ pub struct LoadedDxil {
     pub key: LayerAKey,
     pub dxil: Vec<u8>,
     pub meta: DxilArtifactMeta,
+}
+
+impl LoadedDxil {
+    /// Reconstructs a full `larp_shader::emit::HostShader` if binding metadata
+    /// is present and valid; returns `None` cleanly for silent fallback.
+    pub fn into_host_shader(self) -> Option<larp_shader::emit::HostShader> {
+        let wire = self.meta.host_shader_wire.as_deref()?;
+        crate::host_shader_codec::decode_bindings(wire, self.dxil)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +620,7 @@ mod tests {
             static_sampler_count: 0,
             dxil_size_bytes: dxil.len(),
             dxil_header_digest_hex: digest,
+            host_shader_wire: None,
         };
         store.write_dxil(&key, &dxil, &meta).unwrap();
         let loaded = store.try_load_dxil(&key).expect("valid pack must load");

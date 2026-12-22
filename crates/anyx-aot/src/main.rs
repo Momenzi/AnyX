@@ -748,6 +748,9 @@ fn compile_and_store_job(
                     .map_or(0, |h| h.static_samplers.len()),
                 dxil_size_bytes: dxil_bytes.len(),
                 dxil_header_digest_hex: header_digest,
+                host_shader_wire: translated_meta
+                    .as_ref()
+                    .map(anyx_common::host_shader_codec::encode_bindings),
             };
             let (rel_file, pack_blake3) = store
                 .write_dxil(layer_a_key, &dxil_bytes, &meta)
@@ -780,6 +783,7 @@ fn compile_and_store_job(
     let header_digest = validate_dxil_container(&host_shader.dxil)
         .map_err(|e| make_err(format!("translated DXIL failed container validation: {e}")))?;
 
+    let host_shader_wire = Some(anyx_common::host_shader_codec::encode_bindings(&host_shader));
     let meta = DxilArtifactMeta {
         shader_hash: job.shader_hash.clone(),
         stage: job.stage.clone(),
@@ -794,6 +798,7 @@ fn compile_and_store_job(
         static_sampler_count: host_shader.static_samplers.len(),
         dxil_size_bytes: host_shader.dxil.len(),
         dxil_header_digest_hex: header_digest,
+        host_shader_wire,
     };
 
     let (rel_file, pack_blake3) = store
