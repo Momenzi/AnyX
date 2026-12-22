@@ -142,6 +142,13 @@ pub struct LayerBManifest {
     pub pack_index_blake3: String,
     pub total_pipelines_indexed: usize,
     pub ready_pipelines: usize,
+    /// Optional packed AMD D3D12 PSO blob store (`blobs.anyxpso`) metadata.
+    #[serde(default)]
+    pub blobs_pack_file: Option<String>,
+    #[serde(default)]
+    pub blobs_pack_entries: usize,
+    #[serde(default)]
+    pub blobs_pack_payload_blake3: Option<String>,
     pub entries: BTreeMap<String, LayerBEntry>,
 }
 

@@ -6,6 +6,7 @@
 pub mod host_shader_codec;
 pub mod keys;
 pub mod policy;
+pub mod pso_blobs;
 pub mod replace;
 pub mod store;
 pub mod vodka_cache;

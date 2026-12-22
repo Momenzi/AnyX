@@ -19,6 +19,9 @@ use anyx_common::policy::{
     AMD_VENDOR_ID, DEFAULT_AMD_DRIVER_VERSION, HostAdapterInfo, Rdna2Policy,
     probe_host_adapter, probe_refused_target_formats,
 };
+use anyx_common::pso_blobs::{
+    PSO_BLOBS_FILENAME, PsoBlobPackReader, pack_vodka_blobs_dir,
+};
 use anyx_common::replace::{ShaderReplacePack, V090_SHADER_PACK_SHA256};
 use anyx_common::store::{
     AotStore, DxilArtifactMeta, DxilSourceKind, FailedShaderEntry, LayerAManifest,
@@ -48,6 +51,13 @@ impl From<CliMode> for AotMode {
             CliMode::Full => AotMode::Full,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PackBlobsMode {
+    All,
+    Drawn,
+    None,
 }
 
 #[derive(Parser, Debug)]
@@ -95,6 +105,12 @@ enum Command {
         /// Optional cap on unique shader translation jobs (for bounded sample builds).
         #[arg(long)]
         limit: Option<usize>,
+        /// Pack VODKA's read-only `pipelines/blobs/` into Layer B `blobs.anyxpso` (`all`, `drawn`, or `none`).
+        #[arg(long, value_enum, default_value_t = PackBlobsMode::All)]
+        pack_blobs: PackBlobsMode,
+        /// Optional cap on PSO blobs packed into `blobs.anyxpso` (for bounded sample builds).
+        #[arg(long)]
+        blob_limit: Option<usize>,
         /// Compute and print build plan without writing any output files.
         #[arg(long)]
         dry_run: bool,
@@ -181,6 +197,8 @@ fn main() -> Result<()> {
             mode,
             threads,
             limit,
+            pack_blobs,
+            blob_limit,
             dry_run,
             device_id,
             driver_version,
@@ -191,6 +209,8 @@ fn main() -> Result<()> {
             mode.into(),
             threads,
             limit,
+            pack_blobs,
+            blob_limit,
             dry_run,
             device_id.as_deref(),
             driver_version.as_deref(),
@@ -429,6 +449,8 @@ fn cmd_build(
     mode: AotMode,
     threads: usize,
     limit: Option<usize>,
+    pack_blobs: PackBlobsMode,
+    blob_limit: Option<usize>,
     dry_run: bool,
     device_override: Option<&str>,
     driver_override: Option<&str>,
@@ -481,11 +503,27 @@ fn cmd_build(
             .iter()
             .filter(|j| !j.quad_masked && replace_pack.dxil_path_for(&j.shader_hash, &j.stage).is_some())
             .count();
+        let blobs_dir = pipelines_dir.join("blobs");
+        let blobs_note = match pack_blobs {
+            PackBlobsMode::None => "disabled (--pack-blobs none)".to_owned(),
+            _ if !blobs_dir.is_dir() => format!("skipped ({} not found)", blobs_dir.display()),
+            PackBlobsMode::All => format!(
+                "all valid VICBLOB1 entries from {}{}",
+                blobs_dir.display(),
+                blob_limit.map_or(String::new(), |n| format!(" (capped at --blob-limit {n})"))
+            ),
+            PackBlobsMode::Drawn => format!(
+                "drawn/available VICBLOB1 entries from {}{}",
+                blobs_dir.display(),
+                blob_limit.map_or(String::new(), |n| format!(" (capped at --blob-limit {n})"))
+            ),
+        };
         println!(
-            "Dry run complete  : {} to translate, {} from shader-replace, ~{:.1} MiB estimated Layer A output. Zero files written.",
+            "Dry run complete  : {} to translate, {} from shader-replace, ~{:.1} MiB estimated Layer A output; Layer B blobs: {}. Zero files written.",
             jobs.len().saturating_sub(replaced),
             replaced,
-            (jobs.len() as f64 * 48.0) / 1024.0
+            (jobs.len() as f64 * 48.0) / 1024.0,
+            blobs_note,
         );
         return Ok(());
     }
@@ -655,6 +693,64 @@ fn cmd_build(
         );
     }
 
+    // Optionally pack read-only VODKA `pipelines/blobs/` into Layer B `blobs.anyxpso`.
+    let pso_dir = store.pso_pack_dir(
+        adapter.vendor_id,
+        adapter.device_id,
+        &adapter.driver_version,
+        mode,
+    );
+    let blobs_src_dir = pipelines_dir.join("blobs");
+    let mut blobs_pack_file = None;
+    let mut blobs_pack_entries = 0usize;
+    let mut blobs_pack_payload_blake3 = None;
+    let mut blobs_pack_bytes = 0u64;
+    let mut blobs_damaged = 0usize;
+
+    if pack_blobs != PackBlobsMode::None && blobs_src_dir.is_dir() {
+        let allowed_filter = if pack_blobs == PackBlobsMode::Drawn {
+            let mapped = load_warm_manifest_drawn_blobs(&pipelines_dir, &pipeline_index.drawn_keys);
+            if mapped.is_empty() {
+                println!(
+                    "Layer B blobs note: no warm-manifest-v2-*.bin found in {} to filter --pack-blobs drawn; packing all valid blobs instead",
+                    pipelines_dir.display()
+                );
+                None
+            } else {
+                Some(mapped)
+            }
+        } else {
+            None
+        };
+        let blobs_out_path = pso_dir.join(PSO_BLOBS_FILENAME);
+        let t_blobs = Instant::now();
+        let (hdr, stats) = pack_vodka_blobs_dir(
+            &blobs_src_dir,
+            &blobs_out_path,
+            adapter.vendor_id,
+            adapter.device_id,
+            &adapter.driver_version,
+            &policy_fp,
+            mode.as_str(),
+            worker_count,
+            blob_limit,
+            allowed_filter.as_ref(),
+        )?;
+        println!(
+            "Layer B blobs     : packed {} AMD tokens ({:.2} MiB, {} damaged skipped) into {} in {:.2}s",
+            stats.packed_entries,
+            stats.total_file_bytes as f64 / (1024.0 * 1024.0),
+            stats.skipped_damaged,
+            blobs_out_path.display(),
+            t_blobs.elapsed().as_secs_f64()
+        );
+        blobs_pack_file = Some(PSO_BLOBS_FILENAME.to_owned());
+        blobs_pack_entries = stats.packed_entries;
+        blobs_pack_payload_blake3 = Some(hdr.payload_blake3);
+        blobs_pack_bytes = stats.total_file_bytes;
+        blobs_damaged = stats.skipped_damaged;
+    }
+
     let ready_pipelines = layer_b_entries.len();
     let layer_b_manifest = LayerBManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
@@ -669,6 +765,9 @@ fn cmd_build(
         pack_index_blake3: String::new(),
         total_pipelines_indexed: selected_pipelines.len(),
         ready_pipelines,
+        blobs_pack_file,
+        blobs_pack_entries,
+        blobs_pack_payload_blake3,
         entries: layer_b_entries,
     };
     let manifest_b_path = store.write_layer_b_pack(layer_b_manifest)?;
@@ -686,13 +785,65 @@ fn cmd_build(
     );
     println!("  Layer A manifest: {}", manifest_a_path.display());
     println!(
-        "  Layer B PSO pack: {} pipelines ready / {} selected in --mode {}",
+        "  Layer B PSO pack: {} pipelines ready / {} selected in --mode {}, {} packed blobs ({:.2} MiB, {} damaged skipped)",
         ready_pipelines,
         selected_pipelines.len(),
-        mode.as_str()
+        mode.as_str(),
+        blobs_pack_entries,
+        blobs_pack_bytes as f64 / (1024.0 * 1024.0),
+        blobs_damaged
     );
     println!("  Layer B manifest: {}", manifest_b_path.display());
     Ok(())
+}
+
+/// Optional helper for `--pack-blobs drawn`: reads any `warm-manifest-v2-*.bin`
+/// files in `<cache>/pipelines/` to map `drawn-pipelines.txt` 16-byte keys to
+/// their 16-byte `blobs::name` identifiers.
+fn load_warm_manifest_drawn_blobs(
+    pipelines_dir: &Path,
+    drawn_keys: &HashSet<String>,
+) -> HashSet<[u8; 16]> {
+    let mut drawn_raw = HashSet::with_capacity(drawn_keys.len());
+    for k in drawn_keys {
+        if let Some(raw) = anyx_common::pso_blobs::parse_hex_16(k) {
+            drawn_raw.insert(raw);
+        }
+    }
+    let mut out = HashSet::new();
+    let Ok(entries) = fs::read_dir(pipelines_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.starts_with("warm-manifest-v2-") || !s.ends_with(".bin") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        // Header: 8-byte VICMAN02 + 32-byte identity; records: 32 bytes each; trailer: 32-byte BLAKE3.
+        if bytes.len() < 72 || &bytes[..8] != b"VICMAN02" {
+            continue;
+        }
+        let body_len = bytes.len() - 32;
+        if blake3::hash(&bytes[..body_len]).as_bytes() != &bytes[body_len..] {
+            continue;
+        }
+        let records = &bytes[40..body_len];
+        if !records.len().is_multiple_of(32) {
+            continue;
+        }
+        for rec in records.chunks_exact(32) {
+            let pkey: [u8; 16] = rec[0..16].try_into().unwrap();
+            let bname: [u8; 16] = rec[16..32].try_into().unwrap();
+            if drawn_raw.contains(&pkey) {
+                out.insert(bname);
+            }
+        }
+    }
+    out
 }
 
 fn compile_and_store_job(
@@ -869,6 +1020,8 @@ fn cmd_verify(out_dir: &Path, replace_dir: Option<&Path>) -> Result<()> {
     let pso_packs = store.list_layer_b_packs()?;
     let mut verified_packs = 0usize;
     let mut verified_pipelines = 0usize;
+    let mut verified_blobs = 0usize;
+    let mut verified_blobs_bytes = 0u64;
     for pack_dir in pso_packs {
         let raw_manifest = fs::read_to_string(pack_dir.join("manifest-pso.json"))?;
         let m: LayerBManifest = serde_json::from_str(&raw_manifest)?;
@@ -893,6 +1046,37 @@ fn cmd_verify(out_dir: &Path, replace_dir: Option<&Path>) -> Result<()> {
             }
             verified_pipelines += 1;
         }
+        if let Some(ref blobs_name) = reloaded.blobs_pack_file {
+            let blobs_path = pack_dir.join(blobs_name);
+            let reader = PsoBlobPackReader::open(&blobs_path, true)
+                .with_context(|| format!("Layer B blobs pack verification failed for {}", blobs_path.display()))?;
+            let hdr = reader.header();
+            if !reader.matches_hardware(reloaded.vendor_id, reloaded.device_id, &reloaded.driver_version) {
+                bail!(
+                    "Layer B blobs.anyxpso hardware/driver mismatch in {}",
+                    blobs_path.display()
+                );
+            }
+            if hdr.policy_key != reloaded.policy_fingerprint {
+                bail!(
+                    "Layer B blobs.anyxpso policy mismatch ({} vs {})",
+                    hdr.policy_key,
+                    reloaded.policy_fingerprint
+                );
+            }
+            if hdr.entry_count as usize != reloaded.blobs_pack_entries {
+                bail!(
+                    "Layer B blobs.anyxpso count mismatch ({} vs manifest {})",
+                    hdr.entry_count,
+                    reloaded.blobs_pack_entries
+                );
+            }
+            if reloaded.blobs_pack_payload_blake3.as_deref() != Some(hdr.payload_blake3.as_str()) {
+                bail!("Layer B blobs.anyxpso payload_blake3 does not match manifest-pso.json");
+            }
+            verified_blobs += reader.len();
+            verified_blobs_bytes += fs::metadata(&blobs_path)?.len();
+        }
         verified_packs += 1;
     }
 
@@ -915,8 +1099,11 @@ fn cmd_verify(out_dir: &Path, replace_dir: Option<&Path>) -> Result<()> {
         manifest_a.failed_shaders.len()
     );
     println!(
-        "Layer B verified  : {} PSO pack(s), {} pipeline entries cross-checked against Layer A",
-        verified_packs, verified_pipelines
+        "Layer B verified  : {} PSO pack(s), {} pipeline entries, {} packed AMD blobs ({:.2} MiB)",
+        verified_packs,
+        verified_pipelines,
+        verified_blobs,
+        verified_blobs_bytes as f64 / (1024.0 * 1024.0)
     );
     Ok(())
 }
@@ -935,17 +1122,19 @@ mod tests {
     }
 
     #[test]
-    fn cli_defaults_to_drawn_mode_for_8gb_gpu() {
+    fn cli_defaults_to_drawn_mode_and_pack_blobs_all() {
         let cli = Cli::try_parse_from(["anyx-aot", "build", "--dry-run"]).unwrap();
         match cli.command {
             Command::Build {
                 mode,
                 threads,
+                pack_blobs,
                 dry_run,
                 ..
             } => {
                 assert_eq!(AotMode::from(mode), AotMode::Drawn);
                 assert_eq!(threads, 4);
+                assert_eq!(pack_blobs, PackBlobsMode::All);
                 assert!(dry_run);
             }
             _ => panic!("expected build command"),
