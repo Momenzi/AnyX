@@ -531,14 +531,17 @@ pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    let local = entries().is_some_and(|dir| {
+    // Check packed Layer B in RAM first (O(log N), zero NTFS syscalls).
+    if crate::anyx_aot::has_pso_blob_for_skip(name) {
+        return true;
+    }
+    entries().is_some_and(|dir| {
         if let Some(key) = parse_hex(name) {
             disk_index(dir).contains(&key)
         } else {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
         }
-    });
-    local || crate::anyx_aot::has_pso_blob(name)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -567,12 +570,17 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in packed Layer B
+/// (`blobs.anyxpso` via single-file `seek_read`, avoiding NTFS per-file opens),
+/// or on local disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone(), BlobSource::Queued);
     }
-    let local = if let Some(dir) = entries() {
+    if let Some(aot_blob) = crate::anyx_aot::try_load_pso_blob(name) {
+        return Found::Blob(Arc::from(aot_blob), BlobSource::AnyxAot);
+    }
+    if let Some(dir) = entries() {
         let _zone = larp_tracy::zone!("pipeline blob: read");
         let began = Instant::now();
         let bytes = std::fs::read(path_of(dir, name));
@@ -586,13 +594,7 @@ fn read(name: &str) -> Found {
         found
     } else {
         Found::Absent
-    };
-    if matches!(local, Found::Absent)
-        && let Some(aot_blob) = crate::anyx_aot::try_load_pso_blob(name)
-    {
-        return Found::Blob(Arc::from(aot_blob), BlobSource::AnyxAot);
     }
-    local
 }
 
 /// The offline preparation hint needs a valid payload, not just a filename.
@@ -806,7 +808,7 @@ pub(super) fn pipeline(
                 }
                 Err(e) => {
                     if matches!(source, BlobSource::AnyxAot) {
-                        crate::anyx_aot::record_pso_blob_rejected(&e);
+                        crate::anyx_aot::record_pso_blob_rejected(name, &e);
                     } else {
                         invalidate_indexed(name);
                     }

@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 pub const AMD_VENDOR_ID: u32 = 0x1002;
 pub const RX_6600_XT_DEVICE_ID: u32 = 0x73ff;
 pub const DEFAULT_AMD_DRIVER_VERSION: &str = "32.0.21045.35002";
+/// Matches `larp-gpu::descriptor::host::title_end(PORTABLE_VIEWS)` for AMD
+/// 1,000,000-slot portable descriptor heaps (`vendor.rs` / `shader_cache.rs`).
+pub const PORTABLE_VIEW_HEAP_LIMIT: u32 = 999_999;
+pub const PORTABLE_VIEW_TITLE_LIMIT: u32 = 606_782;
 
 /// Live hardware / driver identity probed via DXGI (or supplied via CLI flags).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,8 +110,8 @@ impl Rdna2Policy {
             } else {
                 Vec::new()
             },
-            view_heap_limit: 999_999,
-            view_title_limit: 999_999,
+            view_heap_limit: PORTABLE_VIEW_HEAP_LIMIT,
+            view_title_limit: PORTABLE_VIEW_TITLE_LIMIT,
             shader_opt_mask: 0,
             f16_native: String::new(),
             bvh_fences: true,
@@ -120,6 +124,60 @@ impl Rdna2Policy {
         };
         policy.apply_to_larp_shader(device_id);
         policy.refresh_from_larp_shader();
+        policy
+    }
+
+    /// Read-only snapshot of the live runtime's already-configured `larp-shader`
+    /// state. NEVER mutates global `larp-shader` settings or bumps
+    /// `settings_generation()`, preserving exact DXIL & PSO cache key parity
+    /// with `Vodka_AMD v0.9.0-amd.1`.
+    pub fn snapshot_live(vendor_id: u32, device_id: u32) -> Self {
+        let amd = vendor_id == AMD_VENDOR_ID;
+        let rdna2 = amd && emit::rdna2_device(device_id);
+        let rx_9000 = amd && matches!(device_id, 0x7550 | 0x7590);
+        let device_id_class = if rdna2 {
+            "amd-rdna2".to_owned()
+        } else if rx_9000 {
+            "amd-rdna4".to_owned()
+        } else if amd {
+            "amd-other".to_owned()
+        } else {
+            format!("vendor-{vendor_id:04x}")
+        };
+        let live = emit::effective_settings();
+        let mut policy = Self {
+            profile_name: if rdna2 { "amd-rdna2".to_owned() } else { device_id_class.clone() },
+            vendor_id,
+            device_id_class,
+            max_wave: live.max_wave,
+            amd: live.amd,
+            rdna2: live.rdna2,
+            rx_9000: live.rx9000,
+            nvidia: live.nvidia,
+            wine: live.facts.wine,
+            join_edges: live.facts.join_edges,
+            loop_exit: live.facts.loop_exit,
+            uniform_first_lane: live.facts.uniform_first_lane,
+            promoted_cbv_shift: live.facts.promoted_cbv_shift,
+            kill_exclusions: live.facts.kill_exclusions.to_vec(),
+            view_heap_limit: live.view_heap,
+            view_title_limit: live.view_title,
+            shader_opt_mask: live.shader_opt,
+            f16_native: format!("{:?}", emit::f16_native_setting()),
+            bvh_fences: live.bvh_fences,
+            coherent_views: live.coherent_views,
+            heap_first_lane: live.heap_first_lane,
+            promote_bindings: live.promote_bindings,
+            root_budget_guard: live.root_budget_guard,
+            translator_sources_digest: emit::key::SOURCES_DIGEST.to_owned(),
+            translator_settings_hash: blake3::hash(&live.encode()).to_hex().to_string(),
+        };
+        if policy.view_heap_limit == 0 {
+            policy.view_heap_limit = PORTABLE_VIEW_HEAP_LIMIT;
+        }
+        if policy.view_title_limit == 0 {
+            policy.view_title_limit = PORTABLE_VIEW_TITLE_LIMIT;
+        }
         policy
     }
 

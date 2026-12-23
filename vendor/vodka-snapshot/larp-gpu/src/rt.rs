@@ -1138,6 +1138,10 @@ struct Structure {
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
+    /// Frame at which this generation was built/cloned, used to distinguish
+    /// truly rapid-churn dynamic BLASes from static world BLASes reusing a
+    /// long-freed title streaming address.
+    built_frame: u64,
     /// Earliest frame on which auto-compaction may touch this generation.
     /// Prevents short-lived or repeatedly rebuilt/rehydrated cutscene BLASes
     /// from churning through segregated compacted slabs before settling.
@@ -2971,6 +2975,11 @@ struct Slabs {
 unsafe impl Send for Slabs {}
 
 static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0, title: 0 });
+/// Lock-free mirror of total backing bytes across [`SLABS`], used to trigger
+/// proactive largest-first compaction on tight (< 10 GiB) GPUs before
+/// dedicated `own` slabs pile up and breach the WDDM budget.
+static SLABS_BYTES: AtomicU64 = AtomicU64::new(0);
+const TIGHT_SLAB_PROACTIVE_THRESHOLD: u64 = 256 << 20;
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
@@ -3053,6 +3062,7 @@ impl Lease {
                 let id = s.next;
                 s.next += 1;
                 s.by_id.insert(id, Slab { resource, gpu, len: whole, free, own, compacted, used: 0 });
+                SLABS_BYTES.fetch_add(whole, Ordering::Relaxed);
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
@@ -3088,6 +3098,7 @@ impl Drop for Lease {
             }
         };
         if let Some(b) = emptied {
+            SLABS_BYTES.fetch_sub(b.len, Ordering::Relaxed);
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
             crate::host::retire(b.resource);
         }
@@ -4271,29 +4282,45 @@ fn worthwhile(size: u64, len: u64) -> bool {
     size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len - len.div_ceil(10))
 }
 
-/// Frames to wait before auto-compacting a newly rehydrated/cloned BLAS so
-/// cutscene/dynamic BLASes rebuilt every few frames stay in their reusable
-/// uncompacted slab instead of churning compacted slabs.
-const REHYDRATE_COMPACT_DELAY: u64 = 15;
+/// Window (in frames) within which overwriting the same address classifies a
+/// BLAS as a rapid-rebuild dynamic/cutscene asset rather than a newly streamed
+/// static world BLAS reusing a previously freed title streaming address.
+const RAPID_REBUILD_WINDOW: u64 = 30;
 
-/// Frames to wait before auto-compacting a title-built (`!rehydrate`) BLAS so
-/// short-lived or periodically rebuilt BLASes keep reusing their uncompacted
-/// slab in place instead of churning through segregated compacted slabs.
-const TITLE_BUILD_COMPACT_DELAY: u64 = 60;
+/// Frames to wait before auto-compacting a newly rehydrated/cloned static BLAS.
+const REHYDRATE_COMPACT_DELAY: u64 = 8;
+/// Under VRAM pressure or elevated RT slab footprint on tight (< 10 GiB) cards,
+/// compact static rehydrated BLASes almost immediately once post-build size lands.
+const REHYDRATE_PRESSURE_DELAY: u64 = 2;
 
-/// Escalated delay when a build/rehydrate/copy overwrites an already standing
-/// structure at the same address (cutscene characters, animated props).
+/// Frames to wait before auto-compacting a title-built (`!rehydrate`) static BLAS.
+const TITLE_BUILD_COMPACT_DELAY: u64 = 36;
+const TITLE_PRESSURE_DELAY: u64 = 12;
+
+/// Escalated delay ONLY when a build/rehydrate/copy rapidly overwrites an
+/// address built within [`RAPID_REBUILD_WINDOW`] frames (cutscene characters,
+/// animated props).
 const REBUILT_COMPACT_DELAY: u64 = 120;
 
-fn compact_ready_frame(frame: u64, rehydrate: bool, overwritten: bool) -> u64 {
-    let delay = if overwritten {
+fn is_rapid_rebuild(previous_built_frame: Option<u64>, frame: u64) -> bool {
+    previous_built_frame.is_some_and(|prev| frame.saturating_sub(prev) < RAPID_REBUILD_WINDOW)
+}
+
+fn compact_ready_frame(frame: u64, rehydrate: bool, rapid_rebuild: bool, urgent: bool) -> u64 {
+    let delay = if rapid_rebuild {
         REBUILT_COMPACT_DELAY
     } else if rehydrate {
-        REHYDRATE_COMPACT_DELAY
+        if urgent { REHYDRATE_PRESSURE_DELAY } else { REHYDRATE_COMPACT_DELAY }
+    } else if urgent {
+        TITLE_PRESSURE_DELAY
     } else {
         TITLE_BUILD_COMPACT_DELAY
     };
     frame.saturating_add(delay)
+}
+
+fn rt_slabs_high(tight: bool) -> bool {
+    tight && SLABS_BYTES.load(Ordering::Relaxed) >= TIGHT_SLAB_PROACTIVE_THRESHOLD
 }
 
 fn candidate<'a>(v: &'a Versions, active: Option<&CopyAccess>, frame: u64) -> Option<(&'a Arc<Lease>, u64)> {
@@ -4359,6 +4386,7 @@ impl Drop for Landed {
                     range: g.range.clone(),
                     ranges: None,
                     compactable: false,
+                    built_frame: g.built_frame,
                     compact_not_before: None,
                     auto_compacted: true,
                     compacted: None,
@@ -4391,7 +4419,7 @@ fn compact_most_for(pressure: bool, tight: bool) -> usize {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     LIMIT.get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok())
         .unwrap_or(if tight {
-            if pressure { 64 } else { 48 }
+            if pressure { 96 } else { 48 }
         } else if pressure {
             256
         } else {
@@ -4446,17 +4474,16 @@ impl CompactBudget {
             self.frame = frame;
             self.bytes = 0;
         }
-        // On tight (< 10 GiB) cards, keep a small steady trickle (16 MiB/frame)
-        // when over_budget so static world-load BLASes still compact down
-        // (~757 -> ~447 MiB) without piling transient compacted slabs on top of
-        // the WDDM cliff.
+        // On tight (< 10 GiB) cards, prioritize draining large uncompacted BLASes
+        // (especially dedicated `own` slabs > 1 MiB, which net-free ~60% of their
+        // VRAM immediately on GPU retirement) before they pile up past budget.
         let limit = if tight {
             if over_budget {
-                16 << 20
-            } else if pressure {
                 32 << 20
+            } else if pressure {
+                64 << 20
             } else {
-                24 << 20
+                32 << 20
             }
         } else if pressure {
             128 << 20
@@ -4607,9 +4634,10 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     static COMPACT_SERIALIZE: Mutex<()> = Mutex::new(());
     let Ok(serial_guard) = COMPACT_SERIALIZE.try_lock() else { return };
     let figures = crate::cardmem::figures();
-    let pressure = rt_pressure(figures);
-    let over_budget = figures.is_some_and(|f| f.over_budget());
     let tight = tight_vram();
+    let slabs_high = rt_slabs_high(tight);
+    let pressure = rt_pressure(figures) || slabs_high;
+    let over_budget = figures.is_some_and(|f| f.over_budget());
     let frame = crate::frame::current();
     if CHURN
         .lock()
@@ -4835,11 +4863,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 range: range.clone(),
                 ranges: from.ranges.clone(),
                 compactable,
-                compact_not_before: Some(compact_ready_frame(
-                    crate::frame::current(),
-                    true,
-                    previous.is_some(),
-                )),
+                built_frame: crate::frame::current(),
+                compact_not_before: Some({
+                    let frame = crate::frame::current();
+                    let rapid = is_rapid_rebuild(previous.as_ref().map(|p| p.built_frame), frame);
+                    let urgent = rt_slabs_high(tight_vram()) || rt_pressure(crate::cardmem::figures());
+                    compact_ready_frame(frame, true, rapid, urgent)
+                }),
                 auto_compacted: from.auto_compacted,
                 compacted,
                 refitted: from.refitted,
@@ -6405,11 +6435,13 @@ fn record_jobs(
                     range,
                     ranges,
                     compactable: compactable_after_build(flags, updating, false),
-                    compact_not_before: Some(compact_ready_frame(
-                        crate::frame::current(),
-                        rehydrate,
-                        previous.is_some(),
-                    )),
+                    built_frame: crate::frame::current(),
+                    compact_not_before: Some({
+                        let frame = crate::frame::current();
+                        let rapid = is_rapid_rebuild(previous.as_ref().map(|p| p.built_frame), frame);
+                        let urgent = rt_slabs_high(tight_vram()) || rt_pressure(crate::cardmem::figures());
+                        compact_ready_frame(frame, rehydrate, rapid, urgent)
+                    }),
                     auto_compacted: false,
                     compacted: None,
                     refitted: updating,
@@ -9944,7 +9976,7 @@ mod prebuilt_tests {
             let old = lease(device, 1024, true);
             let mut v = Versions::<Structure>::new();
             let mut build = source(old.clone());
-            build.compact_not_before = Some(compact_ready_frame(100, false, false));
+            build.compact_not_before = Some(compact_ready_frame(100, false, false, false));
             let g = v.record(build);
             v.submit(&g, false).unwrap();
             assert!(candidate(&v, None, 99).is_none());
@@ -9952,14 +9984,26 @@ mod prebuilt_tests {
             assert!(candidate(&v, None, 100 + TITLE_BUILD_COMPACT_DELAY).is_some());
 
             let mut rehyd = source(old.clone());
-            rehyd.compact_not_before = Some(compact_ready_frame(200, true, false));
+            rehyd.compact_not_before = Some(compact_ready_frame(200, true, false, false));
             let g2 = v.record(rehyd);
             v.submit(&g2, false).unwrap();
             assert!(candidate(&v, None, 200 + REHYDRATE_COMPACT_DELAY - 1).is_none());
             assert!(candidate(&v, None, 200 + REHYDRATE_COMPACT_DELAY).is_some());
 
+            // Urgent (pressure / high RT slabs) accelerates static rehydrates to 2 frames.
+            let mut urgent_rehyd = source(old.clone());
+            urgent_rehyd.compact_not_before = Some(compact_ready_frame(250, true, false, true));
+            let g_urg = v.record(urgent_rehyd);
+            v.submit(&g_urg, false).unwrap();
+            assert!(candidate(&v, None, 250 + REHYDRATE_PRESSURE_DELAY - 1).is_none());
+            assert!(candidate(&v, None, 250 + REHYDRATE_PRESSURE_DELAY).is_some());
+
+            // Rapid rebuild (< RAPID_REBUILD_WINDOW) stays gated for REBUILT_COMPACT_DELAY
+            // even when urgent, while reusing a stale VA (> RAPID_REBUILD_WINDOW) does not.
+            assert!(is_rapid_rebuild(Some(290), 300));
+            assert!(!is_rapid_rebuild(Some(200), 300));
             let mut rebuilt = source(old);
-            rebuilt.compact_not_before = Some(compact_ready_frame(300, true, true));
+            rebuilt.compact_not_before = Some(compact_ready_frame(300, true, true, true));
             let g3 = v.record(rebuilt);
             v.submit(&g3, false).unwrap();
             assert!(candidate(&v, None, 300 + REBUILT_COMPACT_DELAY - 1).is_none());
@@ -9972,8 +10016,8 @@ mod prebuilt_tests {
         let mib = 1 << 20;
         let mut budget = CompactBudget::default();
         let mut found = vec![
-            CompactCandidate { name: 1, build: 1, old_len: 10 * mib, size: 4 * mib, title: false },
-            CompactCandidate { name: 2, build: 1, old_len: 10 * mib, size: 4 * mib, title: false },
+            CompactCandidate { name: 1, build: 1, old_len: 20 * mib, size: 8 * mib, title: false },
+            CompactCandidate { name: 2, build: 1, old_len: 20 * mib, size: 8 * mib, title: false },
         ];
         budget.reserve_for(1, true, true, true, &mut found);
         assert_eq!(found.len(), 1);
@@ -10548,6 +10592,7 @@ mod cpu_overhaul_tests {
             range: None,
             ranges: None,
             compactable: false,
+            built_frame: 0,
             compact_not_before: None,
             auto_compacted: false,
             compacted: None,

@@ -10,15 +10,15 @@
 //!   `%LocalAppData%\AMD\DxCache` was cleared). Any mismatch or circuit-breaker
 //!   trip disables Layer B cleanly while keeping Layer A DXIL 100% active.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyx_common::keys::{AotMode, LayerAKey};
 use anyx_common::policy::{HostAdapterInfo, Rdna2Policy, probe_host_adapter};
-use anyx_common::pso_blobs::{PSO_BLOBS_FILENAME, PsoBlobPackReader};
+use anyx_common::pso_blobs::{PSO_BLOBS_FILENAME, PsoBlobPackReader, parse_hex_16};
 use anyx_common::store::{AotStore, DxilSourceKind};
 use larp_shader::emit::{self, HostShader};
 
@@ -39,12 +39,16 @@ struct IndexedEntry {
 struct PsoBlobLayer {
     reader: PsoBlobPackReader,
     hits: AtomicU64,
+    skipped: AtomicU64,
     misses: AtomicU64,
     driver_rejected: AtomicU64,
     consecutive_rejected: AtomicU64,
     load_us: AtomicU64,
     disabled: AtomicBool,
     logged_bucket: AtomicU64,
+    /// Individual keys rejected by D3D12 this session so subsequent lookups
+    /// fall straight through to local disk.
+    rejected_keys: RwLock<HashSet<[u8; 16]>>,
 }
 
 impl PsoBlobLayer {
@@ -52,17 +56,26 @@ impl PsoBlobLayer {
         Self {
             reader,
             hits: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             driver_rejected: AtomicU64::new(0),
             consecutive_rejected: AtomicU64::new(0),
             load_us: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
             logged_bucket: AtomicU64::new(0),
+            rejected_keys: RwLock::new(HashSet::new()),
         }
     }
 
     fn is_disabled(&self) -> bool {
         self.disabled.load(Ordering::Acquire)
+    }
+
+    fn is_key_rejected(&self, key: &[u8; 16]) -> bool {
+        self.rejected_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
     }
 
     fn record_accepted(&self, elapsed_us: u64) {
@@ -74,7 +87,13 @@ impl PsoBlobLayer {
 
     /// Records a driver rejection for a Layer B blob. Returns `true` on the
     /// exact call that trips the session circuit breaker.
-    fn record_rejected(&self) -> bool {
+    fn record_rejected(&self, name: &str) -> bool {
+        if let Some(key) = parse_hex_16(name) {
+            self.rejected_keys
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key);
+        }
         self.driver_rejected.fetch_add(1, Ordering::Relaxed);
         let streak = self.consecutive_rejected.fetch_add(1, Ordering::AcqRel) + 1;
         let tripped = streak > CONSECUTIVE_REJECT_THRESHOLD
@@ -85,6 +104,7 @@ impl PsoBlobLayer {
 
     fn maybe_log_summary(&self) {
         let hits = self.hits.load(Ordering::Relaxed);
+        let skipped = self.skipped.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
         let rejected = self.driver_rejected.load(Ordering::Relaxed);
         let total = hits + misses + rejected;
@@ -109,6 +129,7 @@ impl PsoBlobLayer {
             .saturating_sub(load_us);
         tracing::info!(
             hits,
+            skipped_via_aot = skipped,
             misses,
             driver_rejected = rejected,
             disabled = self.is_disabled(),
@@ -227,7 +248,9 @@ fn load_state_from_dir(dir: &Path, adapter: &HostAdapterInfo) -> Option<AotState
     let mut index = HashMap::new();
     match store.read_layer_a_manifest() {
         Ok(manifest) => {
-            let live_policy = Rdna2Policy::for_device(adapter.vendor_id, adapter.device_id);
+            // Read-only snapshot of live larp-shader state (NEVER mutate
+            // process-global translator settings from the runtime AOT loader).
+            let live_policy = Rdna2Policy::snapshot_live(adapter.vendor_id, adapter.device_id);
             let live_fp = live_policy.policy_fingerprint();
             if manifest.translator_sources_digest != emit::key::SOURCES_DIGEST
                 || manifest.policy_fingerprint != live_fp
@@ -326,22 +349,51 @@ pub(crate) fn try_load(container: &[u8], quad_masked: bool) -> Option<HostShader
 }
 
 /// Lock-free O(log N) existence check in Layer B `blobs.anyxpso`.
-/// Returns `false` when Layer B is absent, mismatched, or circuit-broken.
+/// Returns `false` when Layer B is absent, mismatched, key-rejected, or circuit-broken.
 pub(crate) fn has_pso_blob(name: &str) -> bool {
     let Some(lb) = state().and_then(|s| s.layer_b.as_ref()) else {
         return false;
     };
-    !lb.is_disabled() && lb.reader.contains_hex(name)
+    if lb.is_disabled() {
+        return false;
+    }
+    let Some(key) = parse_hex_16(name) else {
+        return false;
+    };
+    !lb.is_key_rejected(&key) && lb.reader.contains_key(&key)
+}
+
+/// Existence check used by startup warm-skip (`pipeline::blobs::on_disk`).
+/// Counts skipped startup pipelines satisfied directly by Layer B in RAM.
+pub(crate) fn has_pso_blob_for_skip(name: &str) -> bool {
+    let Some(lb) = state().and_then(|s| s.layer_b.as_ref()) else {
+        return false;
+    };
+    if lb.is_disabled() {
+        return false;
+    }
+    let Some(key) = parse_hex_16(name) else {
+        return false;
+    };
+    if !lb.is_key_rejected(&key) && lb.reader.contains_key(&key) {
+        lb.skipped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// Lock-free O(log N) lookup of a packed AMD D3D12 cached PSO blob in Layer B.
-/// Returns `None` silently when absent, disabled, or unreadable.
+/// Returns `None` silently when absent, disabled, key-rejected, or unreadable.
 pub(crate) fn try_load_pso_blob(name: &str) -> Option<Vec<u8>> {
     let lb = state()?.layer_b.as_ref()?;
     if lb.is_disabled() {
         return None;
     }
-    match lb.reader.get_hex(name) {
+    let key = parse_hex_16(name)?;
+    if lb.is_key_rejected(&key) {
+        return None;
+    }
+    match lb.reader.get_key(&key) {
         Some(blob) => Some(blob),
         None => {
             lb.misses.fetch_add(1, Ordering::Relaxed);
@@ -361,9 +413,9 @@ pub(crate) fn record_pso_blob_accepted(elapsed_us: u64) {
 /// Called by `pipeline::blobs` when D3D12 rejects a Layer B cached blob.
 /// Trips the session circuit breaker after [`CONSECUTIVE_REJECT_THRESHOLD`]
 /// consecutive rejections without affecting Layer A DXIL.
-pub(crate) fn record_pso_blob_rejected(error: &windows::core::Error) {
+pub(crate) fn record_pso_blob_rejected(name: &str, error: &windows::core::Error) {
     if let Some(lb) = state().and_then(|s| s.layer_b.as_ref()) {
-        if lb.record_rejected() {
+        if lb.record_rejected(name) {
             tracing::info!(
                 error = %error,
                 threshold = CONSECUTIVE_REJECT_THRESHOLD,
@@ -485,9 +537,18 @@ mod tests {
             .unwrap();
         builder.finish().unwrap();
 
-        // Matching GPU + driver loads BOTH Layer A and Layer B.
+        // Matching GPU + driver loads BOTH Layer A and Layer B without mutating
+        // process-global larp-shader settings.
+        let gen_before = emit::settings_generation();
+        let title_limit_before = emit::view_title_limit();
         let matching_adapter = HostAdapterInfo::rx_6600_xt_default();
         let st_match = load_state_from_dir(&dir, &matching_adapter).unwrap();
+        assert_eq!(
+            emit::settings_generation(),
+            gen_before,
+            "runtime AOT loader must never mutate global larp-shader settings"
+        );
+        assert_eq!(emit::view_title_limit(), title_limit_before);
         assert_eq!(st_match.index.len(), 1);
         assert!(st_match.layer_b.is_some());
 
@@ -533,10 +594,11 @@ mod tests {
             .unwrap();
         builder.finish().unwrap();
 
+        let key_hex = "abcdef0123456789abcdef0123456789";
         let layer = PsoBlobLayer::new(PsoBlobPackReader::open(&blobs_path, true).unwrap());
         // 10 rejections followed by 1 accept resets the streak.
         for _ in 0..10 {
-            assert!(!layer.record_rejected());
+            assert!(!layer.record_rejected("00000000000000000000000000000001"));
             assert!(!layer.is_disabled());
         }
         layer.record_accepted(120);
@@ -544,13 +606,17 @@ mod tests {
 
         // 16 consecutive rejections do not trip yet; the 17th (> 16) trips cleanly once.
         for _ in 0..CONSECUTIVE_REJECT_THRESHOLD {
-            assert!(!layer.record_rejected());
+            assert!(!layer.record_rejected(key_hex));
             assert!(!layer.is_disabled());
         }
-        assert!(layer.record_rejected(), "17th consecutive rejection must trip circuit breaker");
+        assert!(
+            layer.record_rejected(key_hex),
+            "17th consecutive rejection must trip circuit breaker"
+        );
         assert!(layer.is_disabled());
+        assert!(layer.is_key_rejected(&parse_hex_16(key_hex).unwrap()));
         // Subsequent rejections do not re-trigger the one-shot trip log.
-        assert!(!layer.record_rejected());
+        assert!(!layer.record_rejected(key_hex));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
