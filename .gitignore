@@ -2,7 +2,9 @@
 /out/
 /test_runtime/cache/
 /test_runtime/data/
+/test_runtime/logs/
 /test_runtime/*.exe
 /test_runtime/*.pdb
 /test_runtime/*.log
+/run_*.ps1
 *.tmp

@@ -20,7 +20,7 @@ use anyx_common::policy::{
     probe_host_adapter, probe_refused_target_formats,
 };
 use anyx_common::pso_blobs::{
-    PSO_BLOBS_FILENAME, PsoBlobPackReader, pack_vodka_blobs_dir,
+    PSO_BLOBS_FILENAME, PsoBlobPackReader, pack_vodka_blobs_dir_with_progress,
 };
 use anyx_common::replace::{ShaderReplacePack, V090_SHADER_PACK_SHA256};
 use anyx_common::store::{
@@ -241,21 +241,58 @@ fn resolve_adapter(device_override: Option<&str>, driver_override: Option<&str>)
     Ok(info)
 }
 
-/// Ensures `--out` never points inside read-only VODKA / GTA6 directories.
-fn ensure_safe_output_dir(out: &Path) -> Result<()> {
-    let norm = out.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    let forbidden = [
-        r"g:\vodka-amd",
-        r"g:\runtimes-vodka\vodka-main",
-        r"c:\rockstar games\gta6",
-    ];
-    for prefix in forbidden {
-        if norm == prefix || norm.starts_with(&format!("{prefix}\\")) {
+/// Ensures `--out` never overwrites game binaries, `shader-replace/`, or raw
+/// VODKA shader/pipeline cache directories. Dedicated subfolders such as
+/// `<cache-dir>/anyx-aot` are permitted.
+fn ensure_safe_output_dir(out: &Path, cache_dir: &Path, replace_dir: &Path) -> Result<()> {
+    let normalize = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let norm = normalize(out);
+    if norm.is_empty() {
+        bail!("--out directory must not be empty");
+    }
+    if out.join("game_scarlett_master.exe").is_file() {
+        bail!(
+            "isolation guard refused --out '{}': game directory must never be mutated",
+            out.display()
+        );
+    }
+    if let Some(parent) = out.parent() {
+        if parent.join("game_scarlett_master.exe").is_file() {
             bail!(
-                "isolation guard refused --out '{}': read-only directory '{}' must never be mutated",
-                out.display(),
-                prefix
+                "isolation guard refused --out '{}': subfolder inside game directory must not be mutated",
+                out.display()
             );
+        }
+    }
+    let norm_replace = normalize(replace_dir);
+    if !norm_replace.is_empty()
+        && (norm == norm_replace || norm.starts_with(&format!("{norm_replace}\\")))
+    {
+        bail!(
+            "isolation guard refused --out '{}': shader-replace directory must never be mutated",
+            out.display()
+        );
+    }
+    let norm_cache = normalize(cache_dir);
+    if !norm_cache.is_empty() {
+        let protected = [
+            norm_cache.clone(),
+            format!("{norm_cache}\\shaders"),
+            format!("{norm_cache}\\pipelines"),
+        ];
+        for p in protected {
+            if norm == p || (p != norm_cache && norm.starts_with(&format!("{p}\\"))) {
+                bail!(
+                    "isolation guard refused --out '{}': VODKA cache directory '{}' must not be overwritten directly (use a dedicated subfolder like <cache>/anyx-aot)",
+                    out.display(),
+                    p
+                );
+            }
         }
     }
     Ok(())
@@ -455,7 +492,7 @@ fn cmd_build(
     device_override: Option<&str>,
     driver_override: Option<&str>,
 ) -> Result<()> {
-    ensure_safe_output_dir(out_dir)?;
+    ensure_safe_output_dir(out_dir, cache_dir, replace_dir)?;
 
     let t0 = Instant::now();
     let adapter = resolve_adapter(device_override, driver_override)?;
@@ -533,7 +570,11 @@ fn cmd_build(
     let store = AotStore::new(out_dir);
 
     let next_idx = AtomicUsize::new(0);
+    let completed_jobs = AtomicUsize::new(0);
+    let total_jobs = jobs.len();
     let results: Mutex<Vec<ShaderJobResult>> = Mutex::new(Vec::with_capacity(jobs.len()));
+
+    println!("ANYX_PROGRESS layer_a 0/{total_jobs} Translating shaders");
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -542,6 +583,12 @@ fn cmd_build(
                 if i >= jobs.len() {
                     break;
                 }
+                let report_progress = || {
+                    let done = completed_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done == total_jobs || done % 64 == 0 {
+                        println!("ANYX_PROGRESS layer_a {done}/{total_jobs} Translating shaders");
+                    }
+                };
                 let job = &jobs[i];
                 let replace_digest = if job.quad_masked {
                     None
@@ -582,6 +629,7 @@ fn cmd_build(
                         entry: Ok(entry),
                         reused: true,
                     });
+                    report_progress();
                     continue;
                 }
 
@@ -599,6 +647,7 @@ fn cmd_build(
                     entry: outcome,
                     reused: false,
                 });
+                report_progress();
             });
         }
     });
@@ -709,14 +758,24 @@ fn cmd_build(
 
     if pack_blobs != PackBlobsMode::None && blobs_src_dir.is_dir() {
         let allowed_filter = if pack_blobs == PackBlobsMode::Drawn {
-            let mapped = load_warm_manifest_drawn_blobs(&pipelines_dir, &pipeline_index.drawn_keys);
+            let mut mapped = load_anyx_used_blobs(&pipelines_dir);
+            let used_count = mapped.len();
+            let warm_mapped = load_warm_manifest_drawn_blobs(&pipelines_dir, &pipeline_index.drawn_keys);
+            let warm_count = warm_mapped.len();
+            mapped.extend(warm_mapped);
             if mapped.is_empty() {
                 println!(
-                    "Layer B blobs note: no warm-manifest-v2-*.bin found in {} to filter --pack-blobs drawn; packing all valid blobs instead",
+                    "Layer B blobs note: no anyx-used-blobs.txt or warm-manifest-v2-*.bin found in {} to filter --pack-blobs drawn; packing all valid blobs instead (play one session first to enable fast drawn-only packing)",
                     pipelines_dir.display()
                 );
                 None
             } else {
+                println!(
+                    "Layer B blobs     : fast O(K) filtered mode using {} active blob keys ({} from anyx-used-blobs.txt, {} from warm-manifest)",
+                    mapped.len(),
+                    used_count,
+                    warm_count
+                );
                 Some(mapped)
             }
         } else {
@@ -724,7 +783,11 @@ fn cmd_build(
         };
         let blobs_out_path = pso_dir.join(PSO_BLOBS_FILENAME);
         let t_blobs = Instant::now();
-        let (hdr, stats) = pack_vodka_blobs_dir(
+        println!("ANYX_PROGRESS layer_b 0/256 Packing AMD PSO blobs");
+        let progress_cb = |done: usize, total: usize, packed: usize| {
+            println!("ANYX_PROGRESS layer_b {done}/{total} packed={packed}");
+        };
+        let (hdr, stats) = pack_vodka_blobs_dir_with_progress(
             &blobs_src_dir,
             &blobs_out_path,
             adapter.vendor_id,
@@ -735,6 +798,7 @@ fn cmd_build(
             worker_count,
             blob_limit,
             allowed_filter.as_ref(),
+            Some(&progress_cb),
         )?;
         println!(
             "Layer B blobs     : packed {} AMD tokens ({:.2} MiB, {} damaged skipped) into {} in {:.2}s",
@@ -749,6 +813,23 @@ fn cmd_build(
         blobs_pack_payload_blake3 = Some(hdr.payload_blake3);
         blobs_pack_bytes = stats.total_file_bytes;
         blobs_damaged = stats.skipped_damaged;
+    } else if pack_blobs == PackBlobsMode::None {
+        // Preserve existing valid blobs.anyxpso metadata on fast DXIL-only rebuilds.
+        let existing_blobs = pso_dir.join(PSO_BLOBS_FILENAME);
+        if existing_blobs.is_file() {
+            if let Ok(reader) = PsoBlobPackReader::open(&existing_blobs, false) {
+                if reader.matches_hardware(
+                    adapter.vendor_id,
+                    adapter.device_id,
+                    &adapter.driver_version,
+                ) {
+                    blobs_pack_file = Some(PSO_BLOBS_FILENAME.to_owned());
+                    blobs_pack_entries = reader.len();
+                    blobs_pack_payload_blake3 = Some(reader.header().payload_blake3.clone());
+                    blobs_pack_bytes = fs::metadata(&existing_blobs).map_or(0, |m| m.len());
+                }
+            }
+        }
     }
 
     let ready_pipelines = layer_b_entries.len();
@@ -795,6 +876,24 @@ fn cmd_build(
     );
     println!("  Layer B manifest: {}", manifest_b_path.display());
     Ok(())
+}
+
+/// Loads active 16-byte `blobs::name` keys recorded by live gameplay in
+/// `<cache>/pipelines/anyx-used-blobs.txt` so `--pack-blobs drawn` can pack
+/// only used AMD PSO tokens directly in O(K) without scanning ~900k NTFS files.
+fn load_anyx_used_blobs(pipelines_dir: &Path) -> HashSet<[u8; 16]> {
+    let mut out = HashSet::new();
+    let path = pipelines_dir.join("anyx-used-blobs.txt");
+    let Ok(text) = fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(key) = anyx_common::pso_blobs::parse_hex_16(trimmed) {
+            out.insert(key);
+        }
+    }
+    out
 }
 
 /// Optional helper for `--pack-blobs drawn`: reads any `warm-manifest-v2-*.bin`
@@ -1114,11 +1213,14 @@ mod tests {
 
     #[test]
     fn isolation_guard_blocks_read_only_directories() {
-        assert!(ensure_safe_output_dir(Path::new(r"G:\VODKA-AMD\cache")).is_err());
-        assert!(ensure_safe_output_dir(Path::new(r"G:\VODKA-AMD")).is_err());
-        assert!(ensure_safe_output_dir(Path::new(r"G:\runtimes-vodka\vodka-main\target")).is_err());
-        assert!(ensure_safe_output_dir(Path::new(r"C:\Rockstar Games\GTA6\aot")).is_err());
-        assert!(ensure_safe_output_dir(Path::new(r"G:\AnyX\out\aot")).is_ok());
+        let cache = Path::new(r"G:\VODKA-AMD\cache");
+        let replace = Path::new(r"G:\VODKA-AMD\shader-replace");
+        assert!(ensure_safe_output_dir(cache, cache, replace).is_err());
+        assert!(ensure_safe_output_dir(&cache.join("shaders"), cache, replace).is_err());
+        assert!(ensure_safe_output_dir(&cache.join("pipelines"), cache, replace).is_err());
+        assert!(ensure_safe_output_dir(replace, cache, replace).is_err());
+        assert!(ensure_safe_output_dir(&cache.join("anyx-aot"), cache, replace).is_ok());
+        assert!(ensure_safe_output_dir(Path::new(r"G:\AnyX\out\aot"), cache, replace).is_ok());
     }
 
     #[test]
